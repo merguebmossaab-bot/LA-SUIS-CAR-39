@@ -1,0 +1,112 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+  }
+
+  html[lang='ar'] body {
+    font-family: 'Tajawal', 'Cairo', sans-serif;
+  }
+
+  html[lang='ar'] h1,
+  html[lang='ar'] h2,
+  html[lang='ar'] h3,
+  html[lang='ar'] h4,
+  html[lang='ar'] .font-display {
+    font-family: 'Cairo', 'Tajawal', sans-serif;
+  }
+
+  html[lang='fr'] body {
+    font-family: 'Inter', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  html[lang='fr'] h1,
+  html[lang='fr'] h2,
+  html[lang='fr'] h3,
+  html[lang='fr'] h4,
+  html[lang='fr'] .font-display {
+    font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #f1f5f9;
+  }
+
+  html.dark ::-webkit-scrollbar-track {
+    background: #09090b;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 9999px;
+  }
+
+  html.dark ::-webkit-scrollbar-thumb {
+    background: #27272a;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #b89328;
+  }
+}
+
+@layer utilities {
+  .gold-gradient-bg {
+    background: linear-gradient(135deg, #c9a438 0%, #b89328 55%, #9a7a1f 100%);
+  }
+
+  html.dark .gold-gradient-bg {
+    background: linear-gradient(135deg, #f2e3ae 0%, #d4af37 52%, #a8831a 100%);
+  }
+
+  .text-gold-accent {
+    color: #b89328;
+  }
+
+  html.dark .text-gold-accent {
+    color: #d4af37;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  #printable-vehicle-sheet,
+  #printable-vehicle-sheet * {
+    visibility: visible !important;
+  }
+
+  #printable-vehicle-sheet {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 20px !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+}

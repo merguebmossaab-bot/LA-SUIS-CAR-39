@@ -1,0 +1,31 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+server/dist/
+
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+server/.env
+server/.env.*
+!.env.example
+!server/.env.example
+!.env.production.example
+!server/.env.production.example
+
+# SQLite Databases, Backups & Private Uploads
+server/data/
+server/backups/
+server/uploads_private/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.enc
+
+# Logs & OS Artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

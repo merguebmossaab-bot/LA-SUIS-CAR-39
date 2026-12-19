@@ -29,19 +29,27 @@ export function registerAlertHook(fn: () => void): void {
 }
 
 /**
- * Logs security events into SQLite `security_logs` and dispatches real-time
+ * Logs security events into Turso `security_logs` and dispatches real-time
  * webhook/Telegram notifications when configured in server/.env.
  */
 export async function sendSecurityAlert(
   payload: SecurityAlertPayload
 ): Promise<void> {
-  const row = insertSecurityLog({
+  const row = await insertSecurityLog({
     event_type: payload.type,
     severity: payload.severity,
     ip: payload.ip || 'unknown',
     path: payload.path || 'unknown',
     details: payload.details.slice(0, 500),
-  });
+  }).catch(() => ({
+    id: 'sec-fallback',
+    event_type: payload.type,
+    severity: payload.severity,
+    ip: payload.ip || 'unknown',
+    path: payload.path || 'unknown',
+    details: payload.details.slice(0, 500),
+    created_at: new Date().toISOString(),
+  }));
 
   if (payload.severity === 'critical' || payload.severity === 'warning') {
     process.stderr.write(

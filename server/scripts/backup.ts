@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { backup } from 'node:sqlite';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import cron from 'node-cron';
 import { ENV } from '../config/env.js';
-import { db } from '../db/database.js';
+import {
+  closeDatabase,
+  exportFullDatabaseSnapshot,
+} from '../db/database.js';
 import { sendSecurityAlert } from '../utils/securityAlert.js';
 
 export interface BackupResult {
@@ -29,36 +31,26 @@ export async function runEncryptedBackupNow(): Promise<BackupResult> {
     .replace(/[:.]/g, '-')
     .replace('T', '_')
     .slice(0, 19);
-  const plainTmpPath = path.resolve(
-    ENV.BACKUP_DIR,
-    `tmp-snapshot-${stamp}-${crypto.randomUUID()}.sqlite`
-  );
   const encFilename = `la-suisse-backup-${stamp}.enc`;
   const encPath = path.resolve(ENV.BACKUP_DIR, encFilename);
 
-  await backup(db, plainTmpPath);
-  try {
-    const rawBytes = fs.readFileSync(plainTmpPath);
-    const iv = crypto.randomBytes(12);
-    const key = getBackupAesKey();
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const encrypted = Buffer.concat([cipher.update(rawBytes), cipher.final()]);
-    const authTag = cipher.getAuthTag();
+  const snapshot = await exportFullDatabaseSnapshot();
+  const rawBytes = Buffer.from(JSON.stringify(snapshot), 'utf8');
+  const iv = crypto.randomBytes(12);
+  const key = getBackupAesKey();
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(rawBytes), cipher.final()]);
+  const authTag = cipher.getAuthTag();
 
-    const envelope = JSON.stringify({
-      v: 1,
-      alg: 'aes-256-gcm',
-      iv: iv.toString('base64'),
-      tag: authTag.toString('base64'),
-      ciphertext: encrypted.toString('base64'),
-      createdAt: new Date().toISOString(),
-    });
-    fs.writeFileSync(encPath, envelope, 'utf8');
-  } finally {
-    if (fs.existsSync(plainTmpPath)) {
-      fs.unlinkSync(plainTmpPath);
-    }
-  }
+  const envelope = JSON.stringify({
+    v: 1,
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: authTag.toString('base64'),
+    ciphertext: encrypted.toString('base64'),
+    createdAt: snapshot.exportedAt,
+  });
+  fs.writeFileSync(encPath, envelope, 'utf8');
 
   // Prune old backups beyond 30 files
   const allFiles = fs
@@ -78,7 +70,7 @@ export async function runEncryptedBackupNow(): Promise<BackupResult> {
     severity: 'info',
     ip: '127.0.0.1',
     path: 'cron:daily-backup',
-    details: `Encrypted SQLite backup written: ${encFilename} (${stat.size} bytes).`,
+    details: `Encrypted Turso snapshot written: ${encFilename} (${stat.size} bytes).`,
   });
 
   return {
@@ -108,10 +100,12 @@ const isEntrypoint =
 if (isEntrypoint) {
   runEncryptedBackupNow()
     .then((res) => {
+      closeDatabase();
       process.stdout.write(`ENCRYPTED_BACKUP_OK ${JSON.stringify(res)}\n`);
       process.exit(0);
     })
     .catch((err) => {
+      closeDatabase();
       process.stderr.write(`ENCRYPTED_BACKUP_FAIL ${String(err)}\n`);
       process.exit(1);
     });

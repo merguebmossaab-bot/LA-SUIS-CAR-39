@@ -51,7 +51,7 @@ router.get('/csrf', (req, res) => {
   res.json({ csrfToken });
 });
 
-router.get('/session', (req, res) => {
+router.get('/session', async (req, res) => {
   const token = req.cookies?.[ADMIN_COOKIE_NAME];
   if (typeof token !== 'string' || !token) {
     res.json({ authenticated: false });
@@ -69,7 +69,7 @@ router.get('/session', (req, res) => {
       res.json({ authenticated: false });
       return;
     }
-    const user = getAdminById(decoded.sub);
+    const user = await getAdminById(decoded.sub);
     if (!user) {
       res.json({ authenticated: false });
       return;
@@ -93,7 +93,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
 
   const { email, password, totpCode } = parsed.data;
   const ip = getClientIp(req);
-  const user = getAdminByEmail(email);
+  const user = await getAdminByEmail(email);
 
   if (user && user.locked_until && Date.now() < user.locked_until) {
     res.status(423).json({
@@ -110,7 +110,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
 
   if (!user || !passwordValid) {
     if (user) {
-      const lockState = recordAdminFailedLogin(
+      const lockState = await recordAdminFailedLogin(
         user.id,
         MAX_DB_LOCKOUT_ATTEMPTS,
         LOCKOUT_WINDOW_MS
@@ -173,7 +173,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
     });
 
     if (!totpValid) {
-      const lockState = recordAdminFailedLogin(
+      const lockState = await recordAdminFailedLogin(
         user.id,
         MAX_DB_LOCKOUT_ATTEMPTS,
         LOCKOUT_WINDOW_MS
@@ -196,7 +196,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
     }
   }
 
-  resetAdminLockout(user.id);
+  await resetAdminLockout(user.id);
   setAdminSessionCookie(res, user.id);
   res.json({
     ok: true,
@@ -205,7 +205,7 @@ router.post('/login', authRateLimiter, async (req, res) => {
   });
 });
 
-router.post('/verify-2fa', authRateLimiter, (req, res) => {
+router.post('/verify-2fa', authRateLimiter, async (req, res) => {
   const parsed = verify2faSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid 2FA verification payload.' });
@@ -225,7 +225,7 @@ router.post('/verify-2fa', authRateLimiter, (req, res) => {
       return;
     }
 
-    const user = getAdminById(decoded.sub);
+    const user = await getAdminById(decoded.sub);
     if (!user || !user.totp_secret || user.totp_enabled !== 1) {
       res.status(401).json({ error: 'Invalid 2FA account state.' });
       return;
@@ -247,7 +247,7 @@ router.post('/verify-2fa', authRateLimiter, (req, res) => {
     });
 
     if (!ok) {
-      const lockState = recordAdminFailedLogin(
+      const lockState = await recordAdminFailedLogin(
         user.id,
         MAX_DB_LOCKOUT_ATTEMPTS,
         LOCKOUT_WINDOW_MS
@@ -269,7 +269,7 @@ router.post('/verify-2fa', authRateLimiter, (req, res) => {
       return;
     }
 
-    resetAdminLockout(user.id);
+    await resetAdminLockout(user.id);
     setAdminSessionCookie(res, user.id);
     res.json({
       ok: true,
@@ -297,7 +297,7 @@ router.post(
       length: 20,
     });
 
-    savePendingTotpSecret(admin.id, secret.base32);
+    await savePendingTotpSecret(admin.id, secret.base32);
     const otpauthUrl = secret.otpauth_url || '';
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
 
@@ -311,14 +311,14 @@ router.post(
 router.post(
   '/2fa/confirm',
   requireAdminAuth,
-  (req: AuthenticatedAdminRequest, res) => {
+  async (req: AuthenticatedAdminRequest, res) => {
     const parsed = totpConfirmSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Valid 6-digit authenticator code required.' });
       return;
     }
 
-    const user = getAdminById(req.adminUser!.id);
+    const user = await getAdminById(req.adminUser!.id);
     if (!user || !user.pending_totp_secret) {
       res.status(400).json({ error: 'No pending 2FA setup found.' });
       return;
@@ -336,7 +336,7 @@ router.post(
       return;
     }
 
-    activateTotpSecret(user.id, user.pending_totp_secret);
+    await activateTotpSecret(user.id, user.pending_totp_secret);
     void sendSecurityAlert({
       type: 'ADMIN_2FA_ENABLED',
       severity: 'info',
@@ -359,7 +359,7 @@ router.post(
       return;
     }
 
-    const user = getAdminById(req.adminUser!.id);
+    const user = await getAdminById(req.adminUser!.id);
     if (!user) {
       res.status(401).json({ error: 'Unauthorized.' });
       return;
@@ -389,7 +389,7 @@ router.post(
       }
     }
 
-    disableTotpSecret(user.id);
+    await disableTotpSecret(user.id);
     res.json({ ok: true, totpEnabled: false });
   }
 );
@@ -406,7 +406,7 @@ router.post(
       return;
     }
 
-    const user = getAdminById(req.adminUser!.id);
+    const user = await getAdminById(req.adminUser!.id);
     if (!user) {
       res.status(401).json({ error: 'Unauthorized.' });
       return;
@@ -422,7 +422,7 @@ router.post(
     }
 
     const newHash = await bcrypt.hash(parsed.data.newPassword, 12);
-    updateAdminPasswordHash(user.id, newHash);
+    await updateAdminPasswordHash(user.id, newHash);
     setAdminSessionCookie(res, user.id);
 
     void sendSecurityAlert({
@@ -444,14 +444,14 @@ export function setResetDeliveryHookForTest(hook: ResetDeliveryHook | null): voi
   resetDeliveryHook = hook;
 }
 
-router.post('/forgot-password', authRateLimiter, (req, res) => {
+router.post('/forgot-password', authRateLimiter, async (req, res) => {
   const parsed = forgotPasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Valid email address is required.' });
     return;
   }
 
-  const user = getAdminByEmail(parsed.data.email);
+  const user = await getAdminByEmail(parsed.data.email);
   if (user) {
     const rawToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = crypto
@@ -460,7 +460,7 @@ router.post('/forgot-password', authRateLimiter, (req, res) => {
       .digest('hex');
     const expiresAtMs = Date.now() + 15 * 60 * 1000;
 
-    createPasswordResetToken(user.id, tokenHash, expiresAtMs);
+    await createPasswordResetToken(user.id, tokenHash, expiresAtMs);
 
     void sendSecurityAlert({
       type: 'PASSWORD_RESET_REQUESTED',
@@ -495,15 +495,15 @@ router.post('/reset-password', authRateLimiter, async (req, res) => {
     .update(parsed.data.token)
     .digest('hex');
 
-  const consumed = consumePasswordResetToken(tokenHash);
+  const consumed = await consumePasswordResetToken(tokenHash);
   if (!consumed.ok) {
     res.status(400).json({ error: 'Reset token is invalid or has expired.' });
     return;
   }
 
   const newHash = await bcrypt.hash(parsed.data.newPassword, 12);
-  updateAdminPasswordHash(consumed.userId, newHash);
-  resetAdminLockout(consumed.userId);
+  await updateAdminPasswordHash(consumed.userId, newHash);
+  await resetAdminLockout(consumed.userId);
 
   void sendSecurityAlert({
     type: 'PASSWORD_CHANGED',

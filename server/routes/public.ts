@@ -15,9 +15,11 @@ import {
 
 const router = Router();
 
-router.get('/bootstrap', (_req, res) => {
-  const allPublic = getPublicVehicles();
-  const config = getShowroomConfig();
+router.get('/bootstrap', async (_req, res) => {
+  const [allPublic, config] = await Promise.all([
+    getPublicVehicles(),
+    getShowroomConfig(),
+  ]);
 
   const visibleVehicles = allPublic.filter((v) => {
     if (v.status === 'sold' && !config.visibility.showSoldOnPublic) {
@@ -44,7 +46,7 @@ router.get('/bootstrap', (_req, res) => {
  * Authoritative Server-Side Price & Trade-In Balance Calculation (Control #9).
  * Client prices/totals/discounts are never trusted; DB price is authoritative.
  */
-router.post('/quote', publicFormLimiter, (req, res) => {
+router.post('/quote', publicFormLimiter, async (req, res) => {
   const parsed = quoteRequestSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid quote calculation request.' });
@@ -55,7 +57,7 @@ router.post('/quote', publicFormLimiter, (req, res) => {
     parsed.data;
   const ip = getClientIp(req);
 
-  const vehicle = getPublicVehicleById(vehicleId);
+  const vehicle = await getPublicVehicleById(vehicleId);
   if (!vehicle) {
     res.status(404).json({ error: 'Vehicle not found.' });
     return;
@@ -79,7 +81,7 @@ router.post('/quote', publicFormLimiter, (req, res) => {
   const safeTradeIn = Math.max(0, Math.round(tradeInValue));
   const remainingBalance = authoritativePrice - safeTradeIn;
 
-  const inquiryId = recordQuoteInquiry({
+  const inquiryId = await recordQuoteInquiry({
     vehicleId: vehicle.id,
     authoritativePrice,
     tradeInValue: safeTradeIn,
@@ -101,14 +103,14 @@ router.post('/quote', publicFormLimiter, (req, res) => {
   });
 });
 
-router.post('/contact-request', publicFormLimiter, (req, res) => {
+router.post('/contact-request', publicFormLimiter, async (req, res) => {
   const parsed = contactRequestSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid vehicle request submission.' });
     return;
   }
 
-  const inquiryId = recordContactInquiry({
+  const inquiryId = await recordContactInquiry({
     desiredModel: parsed.data.desiredModel,
     budget: parsed.data.budget,
     wilayaCode: parsed.data.wilayaCode,

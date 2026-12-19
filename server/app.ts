@@ -3,6 +3,7 @@ import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { ENV } from './config/env.js';
+import { initDatabase } from './db/database.js';
 import {
   blockSensitivePaths,
   botFirewallAndPayloadGuard,
@@ -42,29 +43,20 @@ export function createApp() {
   // Layer 3: Strict CSRF double-submit verification on all state-changing API calls
   app.use('/api', requireCsrf);
 
-  // Layer 4: Isolated API route handlers
+  // Layer 4: Ensure Turso tables exist before handling API traffic, then route
+  app.use('/api', async (_req, _res, next) => {
+    try {
+      await initDatabase();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
   app.use('/api/auth', authRouter);
   app.use('/api/public', publicRouter);
   app.use('/api/admin', adminRouter);
 
-  // Layer 5: Controlled read-only serving for sanitized uploaded images
-  app.get('/uploads/:filename', (req, res) => {
-    const filename = req.params.filename;
-    if (!/^[0-9a-f-]{36}\.(jpg|png|webp)$/i.test(filename)) {
-      res.status(404).json({ error: 'Not found.' });
-      return;
-    }
-    const resolved = path.resolve(ENV.UPLOAD_DIR, filename);
-    if (!resolved.startsWith(ENV.UPLOAD_DIR) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Not found.' });
-      return;
-    }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'");
-    res.sendFile(resolved);
-  });
-
-  // Layer 6: Static built frontend bundle (when dist/ exists)
+  // Layer 5: Static built frontend bundle (when dist/ exists; images live on Cloudinary)
   const distDir = path.resolve(ENV.PROJECT_ROOT, 'dist');
   if (fs.existsSync(distDir)) {
     app.use(express.static(distDir, { dotfiles: 'deny', index: 'index.html' }));
@@ -77,7 +69,7 @@ export function createApp() {
     });
   }
 
-  // Layer 7: Generic production-safe error handler (never expose SQL or stack traces)
+  // Layer 6: Generic production-safe error handler (never expose SQL or stack traces)
   app.use(
     (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       const status =

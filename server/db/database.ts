@@ -1,7 +1,13 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  createClient,
+  type Client,
+  type InValue,
+  type Transaction,
+} from '@libsql/client';
 import bcrypt from 'bcryptjs';
 import { ENV } from '../config/env.js';
 
@@ -87,15 +93,27 @@ export interface SecurityLogRow {
   created_at: string;
 }
 
-fs.mkdirSync(path.dirname(ENV.DB_PATH), { recursive: true });
-fs.mkdirSync(ENV.UPLOAD_DIR, { recursive: true });
-fs.mkdirSync(ENV.BACKUP_DIR, { recursive: true });
+type SqlExecutor = Pick<Client, 'execute'> | Pick<Transaction, 'execute'>;
 
-export const db = new DatabaseSync(ENV.DB_PATH);
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+function ensureLocalLibsqlDir(url: string): void {
+  if (!url.startsWith('file:')) return;
+  const raw = url.slice('file:'.length);
+  if (!raw || raw === ':memory:') return;
+  const resolvedPath =
+    url.startsWith('file:///') || url.startsWith('file://localhost/')
+      ? fileURLToPath(url)
+      : path.resolve(ENV.PROJECT_ROOT, raw);
+  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+}
 
-db.exec(`
+ensureLocalLibsqlDir(ENV.TURSO_DATABASE_URL);
+
+export const db: Client = createClient({
+  url: ENV.TURSO_DATABASE_URL,
+  ...(ENV.TURSO_AUTH_TOKEN ? { authToken: ENV.TURSO_AUTH_TOKEN } : {}),
+});
+
+const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS admin_users (
     id TEXT PRIMARY KEY,
     email TEXT UNIQUE NOT NULL,
@@ -180,7 +198,7 @@ db.exec(`
     details TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
-`);
+`;
 
 const SEED_VEHICLES: FullVehicleRow[] = [
   {
@@ -418,270 +436,47 @@ const SEED_VEHICLES: FullVehicleRow[] = [
   },
 ];
 
-function initializeDatabase() {
-  const adminCount = db
-    .prepare('SELECT COUNT(*) as cnt FROM admin_users')
-    .get() as { cnt: number };
+const UPSERT_VEHICLE_SQL = `
+  INSERT INTO vehicles (
+    id, stock_code, name, year, price, vehicle_type, origin, transmission,
+    fuel, mileage, engine, color, status, document_status, image, video_url,
+    notes_ar, notes_fr, vin, purchase_price, extra_costs, sale_price,
+    supplier_name, date_added, date_sold, internal_notes, buyer_name,
+    buyer_phone, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    stock_code = excluded.stock_code,
+    name = excluded.name,
+    year = excluded.year,
+    price = excluded.price,
+    vehicle_type = excluded.vehicle_type,
+    origin = excluded.origin,
+    transmission = excluded.transmission,
+    fuel = excluded.fuel,
+    mileage = excluded.mileage,
+    engine = excluded.engine,
+    color = excluded.color,
+    status = excluded.status,
+    document_status = excluded.document_status,
+    image = excluded.image,
+    video_url = excluded.video_url,
+    notes_ar = excluded.notes_ar,
+    notes_fr = excluded.notes_fr,
+    vin = excluded.vin,
+    purchase_price = excluded.purchase_price,
+    extra_costs = excluded.extra_costs,
+    sale_price = excluded.sale_price,
+    supplier_name = excluded.supplier_name,
+    date_added = excluded.date_added,
+    date_sold = excluded.date_sold,
+    internal_notes = excluded.internal_notes,
+    buyer_name = excluded.buyer_name,
+    buyer_phone = excluded.buyer_phone,
+    updated_at = excluded.updated_at
+`;
 
-  if (adminCount.cnt === 0) {
-    const now = new Date().toISOString();
-    const passwordHash = bcrypt.hashSync(ENV.ADMIN_INITIAL_PASSWORD, 12);
-    db.prepare(
-      `INSERT INTO admin_users (
-        id, email, password_hash, totp_secret, pending_totp_secret,
-        totp_enabled, failed_attempts, locked_until, created_at, updated_at
-      ) VALUES (?, ?, ?, NULL, NULL, 0, 0, NULL, ?, ?)`
-    ).run(
-      `admin-${crypto.randomUUID()}`,
-      ENV.ADMIN_INITIAL_EMAIL,
-      passwordHash,
-      now,
-      now
-    );
-  }
-
-  const vehicleCount = db
-    .prepare('SELECT COUNT(*) as cnt FROM vehicles')
-    .get() as { cnt: number };
-
-  if (vehicleCount.cnt === 0) {
-    seedInitialVehiclesToDb();
-  }
-
-  const settingsCount = db
-    .prepare('SELECT COUNT(*) as cnt FROM showroom_settings')
-    .get() as { cnt: number };
-
-  if (settingsCount.cnt === 0) {
-    const now = new Date().toISOString();
-    const upsertSetting = db.prepare(
-      'INSERT OR IGNORE INTO showroom_settings (key, value_json, updated_at) VALUES (?, ?, ?)'
-    );
-    upsertSetting.run(
-      'visibility',
-      JSON.stringify({ showSoldOnPublic: true, showMaintenanceOnPublic: false }),
-      now
-    );
-    upsertSetting.run(
-      'social_links',
-      JSON.stringify({
-        facebook: 'https://www.facebook.com/lasuisseautomobiles',
-        instagram: 'https://www.instagram.com/lasuisseautomobiles',
-        tiktok: 'https://www.tiktok.com/@lasuisseautomobiles',
-        youtube: 'https://www.youtube.com/@lasuisseautomobiles',
-      }),
-      now
-    );
-    upsertSetting.run(
-      'contact_phones',
-      JSON.stringify([
-        {
-          id: 'phone-primary',
-          labelAr: 'الرقم الرئيسي والمبيعات',
-          labelFr: 'Ligne principale & Ventes',
-          display: '0540 40 07 21',
-          whatsapp: '213540400721',
-        },
-      ]),
-      now
-    );
-  }
-}
-
-export function seedInitialVehiclesToDb(): void {
-  const now = new Date().toISOString();
-  const insert = db.prepare(`
-    INSERT OR REPLACE INTO vehicles (
-      id, stock_code, name, year, price, vehicle_type, origin, transmission,
-      fuel, mileage, engine, color, status, document_status, image, video_url,
-      notes_ar, notes_fr, vin, purchase_price, extra_costs, sale_price,
-      supplier_name, date_added, date_sold, internal_notes, buyer_name,
-      buyer_phone, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  for (const v of SEED_VEHICLES) {
-    insert.run(
-      v.id,
-      v.stockCode,
-      v.name,
-      v.year,
-      v.price,
-      v.vehicleType,
-      v.origin,
-      v.transmission,
-      v.fuel,
-      v.mileage,
-      v.engine,
-      v.color,
-      v.status,
-      v.documentStatus,
-      v.image,
-      v.videoUrl ?? null,
-      v.notesAr,
-      v.notesFr,
-      v.vin,
-      v.purchasePrice,
-      v.extraCosts,
-      v.salePrice ?? null,
-      v.supplierName,
-      v.dateAdded,
-      v.dateSold ?? null,
-      v.internalNotes,
-      v.buyerName ?? null,
-      v.buyerPhone ?? null,
-      now
-    );
-  }
-}
-
-initializeDatabase();
-
-/**
- * Least-privilege public SQL projection: NEVER selects VIN, financial, buyer,
- * supplier, stockCode, documentStatus, or internalNotes columns.
- */
-export function getPublicVehicles(): PublicVehicleRow[] {
-  const rows = db
-    .prepare(
-      `SELECT id, name, year, price, vehicle_type, origin, transmission,
-              fuel, mileage, engine, color, status, image, video_url,
-              notes_ar, notes_fr
-       FROM vehicles
-       ORDER BY year DESC, price ASC`
-    )
-    .all() as Array<Record<string, unknown>>;
-
-  return rows.map((r) => ({
-    id: String(r.id),
-    name: String(r.name),
-    year: Number(r.year),
-    price: Number(r.price),
-    vehicleType: r.vehicle_type as VehicleType,
-    origin: r.origin as VehicleOrigin,
-    transmission: r.transmission as TransmissionType,
-    fuel: r.fuel as FuelType,
-    mileage: Number(r.mileage),
-    engine: String(r.engine),
-    color: String(r.color),
-    status: r.status as VehicleStatus,
-    image: String(r.image),
-    ...(r.video_url ? { videoUrl: String(r.video_url) } : {}),
-    notesAr: String(r.notes_ar),
-    notesFr: String(r.notes_fr),
-  }));
-}
-
-export function getPublicVehicleById(id: string): PublicVehicleRow | null {
-  const r = db
-    .prepare(
-      `SELECT id, name, year, price, vehicle_type, origin, transmission,
-              fuel, mileage, engine, color, status, image, video_url,
-              notes_ar, notes_fr
-       FROM vehicles WHERE id = ?`
-    )
-    .get(id) as Record<string, unknown> | undefined;
-
-  if (!r) return null;
-  return {
-    id: String(r.id),
-    name: String(r.name),
-    year: Number(r.year),
-    price: Number(r.price),
-    vehicleType: r.vehicle_type as VehicleType,
-    origin: r.origin as VehicleOrigin,
-    transmission: r.transmission as TransmissionType,
-    fuel: r.fuel as FuelType,
-    mileage: Number(r.mileage),
-    engine: String(r.engine),
-    color: String(r.color),
-    status: r.status as VehicleStatus,
-    image: String(r.image),
-    ...(r.video_url ? { videoUrl: String(r.video_url) } : {}),
-    notesAr: String(r.notes_ar),
-    notesFr: String(r.notes_fr),
-  };
-}
-
-export function getPrivateVehiclesAdmin(): FullVehicleRow[] {
-  const rows = db
-    .prepare('SELECT * FROM vehicles ORDER BY date_added DESC, year DESC')
-    .all() as Array<Record<string, unknown>>;
-
-  return rows.map((r) => ({
-    id: String(r.id),
-    stockCode: String(r.stock_code),
-    name: String(r.name),
-    year: Number(r.year),
-    price: Number(r.price),
-    vehicleType: r.vehicle_type as VehicleType,
-    origin: r.origin as VehicleOrigin,
-    transmission: r.transmission as TransmissionType,
-    fuel: r.fuel as FuelType,
-    mileage: Number(r.mileage),
-    engine: String(r.engine),
-    color: String(r.color),
-    status: r.status as VehicleStatus,
-    documentStatus: r.document_status as DocumentStatus,
-    image: String(r.image),
-    ...(r.video_url ? { videoUrl: String(r.video_url) } : {}),
-    notesAr: String(r.notes_ar),
-    notesFr: String(r.notes_fr),
-    vin: String(r.vin || ''),
-    purchasePrice: Number(r.purchase_price || 0),
-    extraCosts: Number(r.extra_costs || 0),
-    ...(r.sale_price !== null && r.sale_price !== undefined
-      ? { salePrice: Number(r.sale_price) }
-      : {}),
-    supplierName: String(r.supplier_name || ''),
-    dateAdded: String(r.date_added),
-    ...(r.date_sold ? { dateSold: String(r.date_sold) } : {}),
-    internalNotes: String(r.internal_notes || ''),
-    ...(r.buyer_name ? { buyerName: String(r.buyer_name) } : {}),
-    ...(r.buyer_phone ? { buyerPhone: String(r.buyer_phone) } : {}),
-  }));
-}
-
-export function upsertVehicleAdmin(v: FullVehicleRow): void {
-  const now = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO vehicles (
-      id, stock_code, name, year, price, vehicle_type, origin, transmission,
-      fuel, mileage, engine, color, status, document_status, image, video_url,
-      notes_ar, notes_fr, vin, purchase_price, extra_costs, sale_price,
-      supplier_name, date_added, date_sold, internal_notes, buyer_name,
-      buyer_phone, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      stock_code = excluded.stock_code,
-      name = excluded.name,
-      year = excluded.year,
-      price = excluded.price,
-      vehicle_type = excluded.vehicle_type,
-      origin = excluded.origin,
-      transmission = excluded.transmission,
-      fuel = excluded.fuel,
-      mileage = excluded.mileage,
-      engine = excluded.engine,
-      color = excluded.color,
-      status = excluded.status,
-      document_status = excluded.document_status,
-      image = excluded.image,
-      video_url = excluded.video_url,
-      notes_ar = excluded.notes_ar,
-      notes_fr = excluded.notes_fr,
-      vin = excluded.vin,
-      purchase_price = excluded.purchase_price,
-      extra_costs = excluded.extra_costs,
-      sale_price = excluded.sale_price,
-      supplier_name = excluded.supplier_name,
-      date_added = excluded.date_added,
-      date_sold = excluded.date_sold,
-      internal_notes = excluded.internal_notes,
-      buyer_name = excluded.buyer_name,
-      buyer_phone = excluded.buyer_phone,
-      updated_at = excluded.updated_at
-  `).run(
+function toVehicleArgs(v: FullVehicleRow, updatedAt: string): InValue[] {
+  return [
     v.id,
     v.stockCode,
     v.name,
@@ -710,30 +505,255 @@ export function upsertVehicleAdmin(v: FullVehicleRow): void {
     v.internalNotes,
     v.buyerName ?? null,
     v.buyerPhone ?? null,
-    now
+    updatedAt,
+  ];
+}
+
+function mapPublicVehicleRow(r: Record<string, unknown>): PublicVehicleRow {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    year: Number(r.year),
+    price: Number(r.price),
+    vehicleType: r.vehicle_type as VehicleType,
+    origin: r.origin as VehicleOrigin,
+    transmission: r.transmission as TransmissionType,
+    fuel: r.fuel as FuelType,
+    mileage: Number(r.mileage),
+    engine: String(r.engine),
+    color: String(r.color),
+    status: r.status as VehicleStatus,
+    image: String(r.image),
+    ...(r.video_url ? { videoUrl: String(r.video_url) } : {}),
+    notesAr: String(r.notes_ar),
+    notesFr: String(r.notes_fr),
+  };
+}
+
+function mapFullVehicleRow(r: Record<string, unknown>): FullVehicleRow {
+  return {
+    ...mapPublicVehicleRow(r),
+    stockCode: String(r.stock_code),
+    documentStatus: r.document_status as DocumentStatus,
+    vin: String(r.vin || ''),
+    purchasePrice: Number(r.purchase_price || 0),
+    extraCosts: Number(r.extra_costs || 0),
+    ...(r.sale_price !== null && r.sale_price !== undefined
+      ? { salePrice: Number(r.sale_price) }
+      : {}),
+    supplierName: String(r.supplier_name || ''),
+    dateAdded: String(r.date_added),
+    ...(r.date_sold ? { dateSold: String(r.date_sold) } : {}),
+    internalNotes: String(r.internal_notes || ''),
+    ...(r.buyer_name ? { buyerName: String(r.buyer_name) } : {}),
+    ...(r.buyer_phone ? { buyerPhone: String(r.buyer_phone) } : {}),
+  };
+}
+
+function mapAdminUserRow(r: Record<string, unknown>): AdminUserRow {
+  return {
+    id: String(r.id),
+    email: String(r.email),
+    password_hash: String(r.password_hash),
+    totp_secret: r.totp_secret ? String(r.totp_secret) : null,
+    pending_totp_secret: r.pending_totp_secret
+      ? String(r.pending_totp_secret)
+      : null,
+    totp_enabled: Number(r.totp_enabled || 0),
+    failed_attempts: Number(r.failed_attempts || 0),
+    locked_until:
+      r.locked_until !== null && r.locked_until !== undefined
+        ? Number(r.locked_until)
+        : null,
+    created_at: String(r.created_at),
+    updated_at: String(r.updated_at),
+  };
+}
+
+async function seedVehiclesWithExecutor(exec: SqlExecutor): Promise<void> {
+  const now = new Date().toISOString();
+  for (const v of SEED_VEHICLES) {
+    await exec.execute({
+      sql: UPSERT_VEHICLE_SQL,
+      args: toVehicleArgs(v, now),
+    });
+  }
+}
+
+export async function seedInitialVehiclesToDb(): Promise<void> {
+  await seedVehiclesWithExecutor(db);
+}
+
+let initPromise: Promise<void> | null = null;
+
+async function performDatabaseInitialization(): Promise<void> {
+  await db.execute('PRAGMA foreign_keys = ON;');
+  await db.executeMultiple(SCHEMA_SQL);
+
+  const adminCountRes = await db.execute(
+    'SELECT COUNT(*) as cnt FROM admin_users'
+  );
+  if (Number(adminCountRes.rows[0]?.cnt ?? 0) === 0) {
+    const now = new Date().toISOString();
+    const passwordHash = await bcrypt.hash(ENV.ADMIN_INITIAL_PASSWORD, 12);
+    await db.execute({
+      sql: `INSERT INTO admin_users (
+        id, email, password_hash, totp_secret, pending_totp_secret,
+        totp_enabled, failed_attempts, locked_until, created_at, updated_at
+      ) VALUES (?, ?, ?, NULL, NULL, 0, 0, NULL, ?, ?)`,
+      args: [
+        `admin-${crypto.randomUUID()}`,
+        ENV.ADMIN_INITIAL_EMAIL,
+        passwordHash,
+        now,
+        now,
+      ],
+    });
+  }
+
+  const vehicleCountRes = await db.execute(
+    'SELECT COUNT(*) as cnt FROM vehicles'
+  );
+  if (Number(vehicleCountRes.rows[0]?.cnt ?? 0) === 0) {
+    await seedInitialVehiclesToDb();
+  }
+
+  const settingsCountRes = await db.execute(
+    'SELECT COUNT(*) as cnt FROM showroom_settings'
+  );
+  if (Number(settingsCountRes.rows[0]?.cnt ?? 0) === 0) {
+    const now = new Date().toISOString();
+    const defaults: Array<[string, unknown]> = [
+      [
+        'visibility',
+        { showSoldOnPublic: true, showMaintenanceOnPublic: false },
+      ],
+      [
+        'social_links',
+        {
+          facebook: 'https://www.facebook.com/lasuisseautomobiles',
+          instagram: 'https://www.instagram.com/lasuisseautomobiles',
+          tiktok: 'https://www.tiktok.com/@lasuisseautomobiles',
+          youtube: 'https://www.youtube.com/@lasuisseautomobiles',
+        },
+      ],
+      [
+        'contact_phones',
+        [
+          {
+            id: 'phone-primary',
+            labelAr: 'الرقم الرئيسي والمبيعات',
+            labelFr: 'Ligne principale & Ventes',
+            display: '0540 40 07 21',
+            whatsapp: '213540400721',
+          },
+        ],
+      ],
+    ];
+    for (const [key, value] of defaults) {
+      await db.execute({
+        sql: 'INSERT OR IGNORE INTO showroom_settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+        args: [key, JSON.stringify(value), now],
+      });
+    }
+  }
+}
+
+/**
+ * Ensures Turso/LibSQL schema and bootstrap records exist exactly once per process.
+ */
+export async function initDatabase(): Promise<void> {
+  if (!initPromise) {
+    initPromise = performDatabaseInitialization().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
+}
+
+export function closeDatabase(): void {
+  db.close();
+}
+
+/**
+ * Least-privilege public SQL projection: NEVER selects VIN, financial, buyer,
+ * supplier, stockCode, documentStatus, or internalNotes columns.
+ */
+export async function getPublicVehicles(): Promise<PublicVehicleRow[]> {
+  const res = await db.execute(
+    `SELECT id, name, year, price, vehicle_type, origin, transmission,
+            fuel, mileage, engine, color, status, image, video_url,
+            notes_ar, notes_fr
+     FROM vehicles
+     ORDER BY year DESC, price ASC`
+  );
+  return res.rows.map((r) =>
+    mapPublicVehicleRow(r as unknown as Record<string, unknown>)
   );
 }
 
-export function deleteVehicleAdmin(id: string): boolean {
-  const result = db.prepare('DELETE FROM vehicles WHERE id = ?').run(id);
-  return Number(result.changes) > 0;
+export async function getPublicVehicleById(
+  id: string
+): Promise<PublicVehicleRow | null> {
+  const res = await db.execute({
+    sql: `SELECT id, name, year, price, vehicle_type, origin, transmission,
+                 fuel, mileage, engine, color, status, image, video_url,
+                 notes_ar, notes_fr
+          FROM vehicles WHERE id = ?`,
+    args: [id],
+  });
+  const row = res.rows[0];
+  if (!row) return null;
+  return mapPublicVehicleRow(row as unknown as Record<string, unknown>);
 }
 
-export function replaceAllVehiclesAdmin(list: FullVehicleRow[]): void {
-  db.exec('BEGIN');
+export async function getPrivateVehiclesAdmin(): Promise<FullVehicleRow[]> {
+  const res = await db.execute(
+    'SELECT * FROM vehicles ORDER BY date_added DESC, year DESC'
+  );
+  return res.rows.map((r) =>
+    mapFullVehicleRow(r as unknown as Record<string, unknown>)
+  );
+}
+
+export async function upsertVehicleAdmin(v: FullVehicleRow): Promise<void> {
+  const now = new Date().toISOString();
+  await db.execute({
+    sql: UPSERT_VEHICLE_SQL,
+    args: toVehicleArgs(v, now),
+  });
+}
+
+export async function deleteVehicleAdmin(id: string): Promise<boolean> {
+  const res = await db.execute({
+    sql: 'DELETE FROM vehicles WHERE id = ?',
+    args: [id],
+  });
+  return Number(res.rowsAffected) > 0;
+}
+
+export async function replaceAllVehiclesAdmin(
+  list: FullVehicleRow[]
+): Promise<void> {
+  const now = new Date().toISOString();
+  const tx = await db.transaction('write');
   try {
-    db.prepare('DELETE FROM vehicles').run();
+    await tx.execute('DELETE FROM vehicles');
     for (const v of list) {
-      upsertVehicleAdmin(v);
+      await tx.execute({
+        sql: UPSERT_VEHICLE_SQL,
+        args: toVehicleArgs(v, now),
+      });
     }
-    db.exec('COMMIT');
+    await tx.commit();
   } catch (err) {
-    db.exec('ROLLBACK');
+    await tx.rollback();
     throw err;
   }
 }
 
-export function getShowroomConfig(): {
+export async function getShowroomConfig(): Promise<{
   visibility: { showSoldOnPublic: boolean; showMaintenanceOnPublic: boolean };
   socialLinks: {
     facebook: string;
@@ -748,11 +768,13 @@ export function getShowroomConfig(): {
     display: string;
     whatsapp: string;
   }>;
-} {
-  const rows = db
-    .prepare('SELECT key, value_json FROM showroom_settings')
-    .all() as Array<{ key: string; value_json: string }>;
-  const map = new Map(rows.map((r) => [r.key, JSON.parse(r.value_json)]));
+}> {
+  const res = await db.execute(
+    'SELECT key, value_json FROM showroom_settings'
+  );
+  const map = new Map(
+    res.rows.map((r) => [String(r.key), JSON.parse(String(r.value_json))])
+  );
   return {
     visibility: map.get('visibility') ?? {
       showSoldOnPublic: true,
@@ -776,16 +798,20 @@ export function getShowroomConfig(): {
   };
 }
 
-export function saveShowroomSettingKey(key: string, value: unknown): void {
+export async function saveShowroomSettingKey(
+  key: string,
+  value: unknown
+): Promise<void> {
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO showroom_settings (key, value_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(key, JSON.stringify(value), now);
+  await db.execute({
+    sql: `INSERT INTO showroom_settings (key, value_json, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    args: [key, JSON.stringify(value), now],
+  });
 }
 
-export function recordQuoteInquiry(data: {
+export async function recordQuoteInquiry(data: {
   vehicleId: string;
   authoritativePrice: number;
   tradeInValue: number;
@@ -793,162 +819,201 @@ export function recordQuoteInquiry(data: {
   wilayaCode?: string;
   clientNote?: string;
   ip: string;
-}): string {
+}): Promise<string> {
   const id = `inq-${crypto.randomUUID()}`;
-  db.prepare(
-    `INSERT INTO inquiries (
+  await db.execute({
+    sql: `INSERT INTO inquiries (
       id, kind, vehicle_id, authoritative_price, trade_in_value,
       remaining_balance, wilaya_code, desired_model, client_note, ip, created_at
-    ) VALUES (?, 'quote', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
-  ).run(
-    id,
-    data.vehicleId,
-    data.authoritativePrice,
-    data.tradeInValue,
-    data.remainingBalance,
-    data.wilayaCode ?? null,
-    data.clientNote ?? null,
-    data.ip,
-    new Date().toISOString()
-  );
+    ) VALUES (?, 'quote', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    args: [
+      id,
+      data.vehicleId,
+      data.authoritativePrice,
+      data.tradeInValue,
+      data.remainingBalance,
+      data.wilayaCode ?? null,
+      data.clientNote ?? null,
+      data.ip,
+      new Date().toISOString(),
+    ],
+  });
   return id;
 }
 
-export function recordContactInquiry(data: {
+export async function recordContactInquiry(data: {
   desiredModel: string;
   budget?: string;
   wilayaCode?: string;
   clientNote?: string;
   ip: string;
-}): string {
+}): Promise<string> {
   const id = `inq-${crypto.randomUUID()}`;
-  db.prepare(
-    `INSERT INTO inquiries (
+  await db.execute({
+    sql: `INSERT INTO inquiries (
       id, kind, vehicle_id, authoritative_price, trade_in_value,
       remaining_balance, wilaya_code, desired_model, client_note, ip, created_at
-    ) VALUES (?, 'contact', NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    data.wilayaCode ?? null,
-    data.desiredModel,
-    `${data.budget ? `Budget: ${data.budget} | ` : ''}${data.clientNote ?? ''}`.trim(),
-    data.ip,
-    new Date().toISOString()
-  );
+    ) VALUES (?, 'contact', NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+    args: [
+      id,
+      data.wilayaCode ?? null,
+      data.desiredModel,
+      `${data.budget ? `Budget: ${data.budget} | ` : ''}${data.clientNote ?? ''}`.trim(),
+      data.ip,
+      new Date().toISOString(),
+    ],
+  });
   return id;
 }
 
-export function getAdminByEmail(email: string): AdminUserRow | null {
-  const row = db
-    .prepare('SELECT * FROM admin_users WHERE email = ?')
-    .get(email.toLowerCase()) as AdminUserRow | undefined;
-  return row ?? null;
+export async function getAdminByEmail(
+  email: string
+): Promise<AdminUserRow | null> {
+  const res = await db.execute({
+    sql: 'SELECT * FROM admin_users WHERE email = ?',
+    args: [email.toLowerCase()],
+  });
+  const row = res.rows[0];
+  return row
+    ? mapAdminUserRow(row as unknown as Record<string, unknown>)
+    : null;
 }
 
-export function getAdminById(id: string): AdminUserRow | null {
-  const row = db
-    .prepare('SELECT * FROM admin_users WHERE id = ?')
-    .get(id) as AdminUserRow | undefined;
-  return row ?? null;
+export async function getAdminById(id: string): Promise<AdminUserRow | null> {
+  const res = await db.execute({
+    sql: 'SELECT * FROM admin_users WHERE id = ?',
+    args: [id],
+  });
+  const row = res.rows[0];
+  return row
+    ? mapAdminUserRow(row as unknown as Record<string, unknown>)
+    : null;
 }
 
-export function recordAdminFailedLogin(
+export async function recordAdminFailedLogin(
   id: string,
   maxAttempts: number,
   lockDurationMs: number
-): { failedAttempts: number; lockedUntil: number | null } {
-  const user = getAdminById(id);
+): Promise<{ failedAttempts: number; lockedUntil: number | null }> {
+  const user = await getAdminById(id);
   if (!user) return { failedAttempts: 0, lockedUntil: null };
   const nextAttempts = user.failed_attempts + 1;
   const lockedUntil =
     nextAttempts >= maxAttempts ? Date.now() + lockDurationMs : null;
-  db.prepare(
-    'UPDATE admin_users SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?'
-  ).run(nextAttempts, lockedUntil, new Date().toISOString(), id);
+  await db.execute({
+    sql: 'UPDATE admin_users SET failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?',
+    args: [nextAttempts, lockedUntil, new Date().toISOString(), id],
+  });
   return { failedAttempts: nextAttempts, lockedUntil };
 }
 
-export function resetAdminLockout(id: string): void {
-  db.prepare(
-    'UPDATE admin_users SET failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
-  ).run(new Date().toISOString(), id);
+export async function resetAdminLockout(id: string): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE admin_users SET failed_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?',
+    args: [new Date().toISOString(), id],
+  });
 }
 
-export function updateAdminPasswordHash(id: string, hash: string): void {
-  db.prepare(
-    'UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?'
-  ).run(hash, new Date().toISOString(), id);
+export async function updateAdminPasswordHash(
+  id: string,
+  hash: string
+): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?',
+    args: [hash, new Date().toISOString(), id],
+  });
 }
 
-export function savePendingTotpSecret(id: string, secret: string): void {
-  db.prepare(
-    'UPDATE admin_users SET pending_totp_secret = ?, updated_at = ? WHERE id = ?'
-  ).run(secret, new Date().toISOString(), id);
+export async function savePendingTotpSecret(
+  id: string,
+  secret: string
+): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE admin_users SET pending_totp_secret = ?, updated_at = ? WHERE id = ?',
+    args: [secret, new Date().toISOString(), id],
+  });
 }
 
-export function activateTotpSecret(id: string, secret: string): void {
-  db.prepare(
-    'UPDATE admin_users SET totp_secret = ?, pending_totp_secret = NULL, totp_enabled = 1, updated_at = ? WHERE id = ?'
-  ).run(secret, new Date().toISOString(), id);
+export async function activateTotpSecret(
+  id: string,
+  secret: string
+): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE admin_users SET totp_secret = ?, pending_totp_secret = NULL, totp_enabled = 1, updated_at = ? WHERE id = ?',
+    args: [secret, new Date().toISOString(), id],
+  });
 }
 
-export function disableTotpSecret(id: string): void {
-  db.prepare(
-    'UPDATE admin_users SET totp_secret = NULL, pending_totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE id = ?'
-  ).run(new Date().toISOString(), id);
+export async function disableTotpSecret(id: string): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE admin_users SET totp_secret = NULL, pending_totp_secret = NULL, totp_enabled = 0, updated_at = ? WHERE id = ?',
+    args: [new Date().toISOString(), id],
+  });
 }
 
-export function createPasswordResetToken(
+export async function createPasswordResetToken(
   userId: string,
   tokenHash: string,
   expiresAtMs: number
-): void {
-  // Invalidate prior unused tokens for this user cleanly
-  db.prepare(
-    'UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL'
-  ).run(Date.now(), userId);
+): Promise<void> {
+  await db.execute({
+    sql: 'UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL',
+    args: [Date.now(), userId],
+  });
 
-  db.prepare(
-    `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
-     VALUES (?, ?, ?, ?, NULL, ?)`
-  ).run(
-    `rst-${crypto.randomUUID()}`,
-    userId,
-    tokenHash,
-    expiresAtMs,
-    new Date().toISOString()
-  );
+  await db.execute({
+    sql: `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
+          VALUES (?, ?, ?, ?, NULL, ?)`,
+    args: [
+      `rst-${crypto.randomUUID()}`,
+      userId,
+      tokenHash,
+      expiresAtMs,
+      new Date().toISOString(),
+    ],
+  });
 }
 
-export function consumePasswordResetToken(
+export async function consumePasswordResetToken(
   tokenHash: string
-): { ok: true; userId: string } | { ok: false } {
-  const row = db
-    .prepare(
-      'SELECT * FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL'
-    )
-    .get(tokenHash) as PasswordResetRow | undefined;
+): Promise<{ ok: true; userId: string } | { ok: false }> {
+  const res = await db.execute({
+    sql: 'SELECT * FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL',
+    args: [tokenHash],
+  });
+  const raw = res.rows[0] as unknown as Record<string, unknown> | undefined;
+  if (!raw) return { ok: false };
 
-  if (!row) return { ok: false };
+  const row: PasswordResetRow = {
+    id: String(raw.id),
+    user_id: String(raw.user_id),
+    token_hash: String(raw.token_hash),
+    expires_at: Number(raw.expires_at),
+    used_at:
+      raw.used_at !== null && raw.used_at !== undefined
+        ? Number(raw.used_at)
+        : null,
+    created_at: String(raw.created_at),
+  };
+
   if (Date.now() > row.expires_at) {
     return { ok: false };
   }
 
-  const update = db
-    .prepare(
-      'UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL'
-    )
-    .run(Date.now(), row.id);
+  const update = await db.execute({
+    sql: 'UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL',
+    args: [Date.now(), row.id],
+  });
 
-  if (Number(update.changes) !== 1) {
+  if (Number(update.rowsAffected) !== 1) {
     return { ok: false };
   }
   return { ok: true, userId: row.user_id };
 }
 
-export function insertSecurityLog(
+export async function insertSecurityLog(
   entry: Omit<SecurityLogRow, 'id' | 'created_at'>
-): SecurityLogRow {
+): Promise<SecurityLogRow> {
   const row: SecurityLogRow = {
     id: `sec-${crypto.randomUUID()}`,
     event_type: entry.event_type,
@@ -958,23 +1023,73 @@ export function insertSecurityLog(
     details: entry.details,
     created_at: new Date().toISOString(),
   };
-  db.prepare(
-    `INSERT INTO security_logs (id, event_type, severity, ip, path, details, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    row.id,
-    row.event_type,
-    row.severity,
-    row.ip,
-    row.path,
-    row.details,
-    row.created_at
-  );
+  await db.execute({
+    sql: `INSERT INTO security_logs (id, event_type, severity, ip, path, details, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      row.id,
+      row.event_type,
+      row.severity,
+      row.ip,
+      row.path,
+      row.details,
+      row.created_at,
+    ],
+  });
   return row;
 }
 
-export function getRecentSecurityLogs(limit = 50): SecurityLogRow[] {
-  return db
-    .prepare('SELECT * FROM security_logs ORDER BY created_at DESC LIMIT ?')
-    .all(limit) as unknown as SecurityLogRow[];
+export async function getRecentSecurityLogs(
+  limit = 50
+): Promise<SecurityLogRow[]> {
+  const res = await db.execute({
+    sql: 'SELECT * FROM security_logs ORDER BY created_at DESC LIMIT ?',
+    args: [limit],
+  });
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    event_type: String(r.event_type),
+    severity: r.severity as SecurityLogRow['severity'],
+    ip: String(r.ip),
+    path: String(r.path),
+    details: String(r.details),
+    created_at: String(r.created_at),
+  }));
+}
+
+export async function exportFullDatabaseSnapshot(): Promise<{
+  format: 'la-suisse-turso-snapshot-v1';
+  exportedAt: string;
+  tables: {
+    admin_users: unknown[];
+    password_reset_tokens: unknown[];
+    vehicles: unknown[];
+    showroom_settings: unknown[];
+    inquiries: unknown[];
+    security_logs: unknown[];
+  };
+}> {
+  await initDatabase();
+  const [adminRes, resetRes, vehiclesRes, settingsRes, inquiriesRes, logsRes] =
+    await Promise.all([
+      db.execute('SELECT * FROM admin_users'),
+      db.execute('SELECT * FROM password_reset_tokens'),
+      db.execute('SELECT * FROM vehicles'),
+      db.execute('SELECT * FROM showroom_settings'),
+      db.execute('SELECT * FROM inquiries'),
+      db.execute('SELECT * FROM security_logs'),
+    ]);
+
+  return {
+    format: 'la-suisse-turso-snapshot-v1',
+    exportedAt: new Date().toISOString(),
+    tables: {
+      admin_users: adminRes.rows,
+      password_reset_tokens: resetRes.rows,
+      vehicles: vehiclesRes.rows,
+      showroom_settings: settingsRes.rows,
+      inquiries: inquiriesRes.rows,
+      security_logs: logsRes.rows,
+    },
+  };
 }

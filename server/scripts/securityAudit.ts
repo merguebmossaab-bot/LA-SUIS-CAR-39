@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import speakeasy from 'speakeasy';
 
@@ -15,8 +16,13 @@ fs.mkdirSync(auditTmpDir, { recursive: true });
 
 process.env.NODE_ENV = 'development';
 process.env.HOST = '127.0.0.1';
-process.env.DB_PATH = path.resolve(auditTmpDir, 'audit.db');
-process.env.UPLOAD_DIR = path.resolve(auditTmpDir, 'uploads');
+process.env.TURSO_DATABASE_URL = pathToFileURL(
+  path.resolve(auditTmpDir, 'audit.db')
+).href;
+process.env.TURSO_AUTH_TOKEN = 'audit-local-token';
+process.env.CLOUDINARY_CLOUD_NAME = 'audit-cloud';
+process.env.CLOUDINARY_API_KEY = 'audit-api-key';
+process.env.CLOUDINARY_API_SECRET = 'audit-api-secret';
 process.env.BACKUP_DIR = path.resolve(auditTmpDir, 'backups');
 process.env.JWT_SECRET =
   process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
@@ -111,10 +117,12 @@ async function runSecurityAudit() {
   process.env.ALLOWED_ORIGIN = baseUrl;
 
   const { createApp } = await import('../app.js');
-  const { db } = await import('../db/database.js');
+  const { db, initDatabase, closeDatabase } = await import('../db/database.js');
   const { setResetDeliveryHookForTest } = await import('../routes/auth.js');
+  const { setCloudinaryUploadHookForTest } = await import('../utils/upload.js');
   const { ENV } = await import('../config/env.js');
 
+  await initDatabase();
   const app = createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) =>
@@ -351,9 +359,11 @@ async function runSecurityAudit() {
     );
 
     // 11. Admin Login (Bcrypt Cost>=12), Cookie Flags, & 2FA TOTP Enforcement
-    const dbAdmin = db
-      .prepare('SELECT password_hash FROM admin_users WHERE email = ?')
-      .get(ENV.ADMIN_INITIAL_EMAIL) as { password_hash: string };
+    const dbAdminRes = await db.execute({
+      sql: 'SELECT password_hash FROM admin_users WHERE email = ?',
+      args: [ENV.ADMIN_INITIAL_EMAIL],
+    });
+    const dbAdmin = dbAdminRes.rows[0] as unknown as { password_hash: string };
     const isBcrypt12 = /^\$2[aby]\$12\$/.test(dbAdmin.password_hash);
 
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
@@ -507,6 +517,11 @@ async function runSecurityAudit() {
       body: bigImgForm,
     });
 
+    let capturedUploadedBuf: Buffer = Buffer.alloc(0);
+    setCloudinaryUploadHookForTest((buf, _mime, publicId) => {
+      capturedUploadedBuf = Buffer.from(buf);
+      return `https://res.cloudinary.com/${ENV.CLOUDINARY_CLOUD_NAME}/image/upload/v1/la-suisse-showroom/vehicles/${publicId}.jpg`;
+    });
     const validExifJpg = buildMinimalJpegWithExif();
     const validForm = new FormData();
     validForm.append(
@@ -519,22 +534,28 @@ async function runSecurityAudit() {
       headers: { Cookie: jar.headerString(), 'X-CSRF-Token': csrfToken },
       body: validForm,
     });
-    const validUploadJson = (await validUpload.json()) as { url: string };
-    const fetchedUploaded = await fetch(`${baseUrl}${validUploadJson.url}`);
-    const uploadedBuf = Buffer.from(await fetchedUploaded.arrayBuffer());
+    setCloudinaryUploadHookForTest(null);
+    const validUploadJson = (await validUpload.json()) as { url?: string };
+    const isCloudinaryHttpsUrl =
+      typeof validUploadJson.url === 'string' &&
+      validUploadJson.url.startsWith(
+        `https://res.cloudinary.com/${ENV.CLOUDINARY_CLOUD_NAME}/`
+      );
     const exifWasStripped =
-      !uploadedBuf.toString('latin1').includes('SECRET_GPS_CAMERA_DATA_XYZ') &&
-      !uploadedBuf.toString('latin1').includes('Exif');
+      capturedUploadedBuf.length > 0 &&
+      !capturedUploadedBuf.toString('latin1').includes('SECRET_GPS_CAMERA_DATA_XYZ') &&
+      !capturedUploadedBuf.toString('latin1').includes('Exif');
 
     record(
-      'Upload Restrictions (Magic Bytes, Max 3MB, Disallowed Types, EXIF Stripped)',
+      'Cloudinary Upload Restrictions (Magic Bytes, Max 3MB, Disallowed Types, EXIF Stripped)',
       phpUpload.status === 400 &&
         svgUpload.status === 400 &&
         spoofUpload.status === 400 &&
         bigImgUpload.status === 413 &&
         validUpload.status === 201 &&
+        isCloudinaryHttpsUrl &&
         exifWasStripped,
-      `PHP=${phpUpload.status}, SVG=${svgUpload.status}, Spoof=${spoofUpload.status}, >3MB=${bigImgUpload.status}, Valid=${validUpload.status}, EXIFStripped=${exifWasStripped}`
+      `PHP=${phpUpload.status}, SVG=${svgUpload.status}, Spoof=${spoofUpload.status}, >3MB=${bigImgUpload.status}, Valid=${validUpload.status}, CloudinaryURL=${isCloudinaryHttpsUrl}, EXIFStripped=${exifWasStripped}`
     );
 
     // 13. Single-Use 15-Minute Password Reset Token Lifecycle
@@ -553,9 +574,13 @@ async function runSecurityAudit() {
     });
     setResetDeliveryHookForTest(null);
 
-    const dbResetRow = db
-      .prepare('SELECT token_hash, expires_at FROM password_reset_tokens LIMIT 1')
-      .get() as { token_hash: string; expires_at: number };
+    const dbResetRes = await db.execute(
+      'SELECT token_hash, expires_at FROM password_reset_tokens LIMIT 1'
+    );
+    const dbResetRow = dbResetRes.rows[0] as unknown as {
+      token_hash: string;
+      expires_at: number;
+    };
     const expectedSha = crypto
       .createHash('sha256')
       .update(capturedResetToken)
@@ -621,14 +646,18 @@ async function runSecurityAudit() {
       Buffer.from(encEnvelope.iv, 'base64')
     );
     decipher.setAuthTag(Buffer.from(encEnvelope.tag, 'base64'));
-    const decryptedSqlite = Buffer.concat([
+    const decryptedSnapshotJson = Buffer.concat([
       decipher.update(Buffer.from(encEnvelope.ciphertext, 'base64')),
       decipher.final(),
-    ]);
-    const isValidSqliteHeader = decryptedSqlite
-      .subarray(0, 15)
-      .toString('ascii')
-      .includes('SQLite format 3');
+    ]).toString('utf8');
+    const parsedSnapshot = JSON.parse(decryptedSnapshotJson) as {
+      format?: string;
+      tables?: { vehicles?: unknown[] };
+    };
+    const isValidTursoSnapshot =
+      parsedSnapshot.format === 'la-suisse-turso-snapshot-v1' &&
+      Array.isArray(parsedSnapshot.tables?.vehicles) &&
+      parsedSnapshot.tables.vehicles.length >= 8;
 
     const logsRes = await fetch(`${baseUrl}/api/admin/security-logs`, {
       headers: { Cookie: jar.headerString() },
@@ -644,9 +673,9 @@ async function runSecurityAudit() {
       recordedTypes.has('PRICE_TAMPERING_ATTEMPT') &&
       recordedTypes.has('INVALID_FILE_UPLOAD');
     record(
-      'AES-256-GCM Encrypted SQLite Backup & Real-Time Security Alert Trail',
-      backupRes.status === 200 && isValidSqliteHeader && alertsOk,
-      `SqliteHeaderOK=${isValidSqliteHeader}, AlertTypesCaptured=${recordedTypes.size}`
+      'AES-256-GCM Encrypted Turso Snapshot Backup & Real-Time Security Alert Trail',
+      backupRes.status === 200 && isValidTursoSnapshot && alertsOk,
+      `TursoSnapshotOK=${isValidTursoSnapshot}, AlertTypesCaptured=${recordedTypes.size}`
     );
 
     // 15. Brute-Force Rate Limiting (5 failed attempts -> 429 Too Many Requests)
@@ -691,9 +720,20 @@ async function runSecurityAudit() {
       process.exitCode = 1;
     }
   } finally {
+    await new Promise((r) => setTimeout(r, 150));
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    db.close();
-    fs.rmSync(auditTmpDir, { recursive: true, force: true });
+    closeDatabase();
+    await new Promise((r) => setTimeout(r, 100));
+    try {
+      fs.rmSync(auditTmpDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
+    } catch {
+      // Ignore transient Windows handle release delay on temp folder cleanup
+    }
   }
 }
 

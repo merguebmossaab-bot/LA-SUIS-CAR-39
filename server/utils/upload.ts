@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
+import { v2 as cloudinary } from 'cloudinary';
 import multer from 'multer';
 import { ENV } from '../config/env.js';
 
@@ -191,10 +191,68 @@ export function stripImageMetadata(
   return stripWebpMetadata(buf);
 }
 
-export function storeSanitizedImageUpload(
+type CloudinaryUploadHook = (
+  buffer: Buffer,
+  mimeType: string,
+  publicId: string
+) => Promise<string> | string;
+
+let cloudinaryUploadHook: CloudinaryUploadHook | null = null;
+
+export function setCloudinaryUploadHookForTest(
+  hook: CloudinaryUploadHook | null
+): void {
+  cloudinaryUploadHook = hook;
+}
+
+async function uploadBufferToCloudinary(
+  stripped: Buffer,
+  format: AllowedImageFormat,
+  mimeType: string,
+  publicId: string
+): Promise<string> {
+  if (cloudinaryUploadHook) {
+    return await cloudinaryUploadHook(stripped, mimeType, publicId);
+  }
+
+  cloudinary.config({
+    cloud_name: ENV.CLOUDINARY_CLOUD_NAME,
+    api_key: ENV.CLOUDINARY_API_KEY,
+    api_secret: ENV.CLOUDINARY_API_SECRET,
+    secure: true,
+  });
+
+  return new Promise<string>((resolve, reject) => {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'la-suisse-showroom/vehicles',
+        public_id: publicId,
+        resource_type: 'image',
+        format,
+        use_filename: false,
+        unique_filename: false,
+        overwrite: false,
+        discard_original_filename: true,
+      },
+      (err, result) => {
+        if (err || !result?.secure_url) {
+          reject(err || new Error('CLOUDINARY_EMPTY_RESPONSE'));
+          return;
+        }
+        resolve(result.secure_url);
+      }
+    );
+    uploadStream.end(stripped);
+  });
+}
+
+export async function storeSanitizedImageUpload(
   rawBuffer: Buffer,
   declaredMime: string
-): { ok: true; filename: string; publicPath: string } | { ok: false; reason: string } {
+): Promise<
+  | { ok: true; filename: string; secureUrl: string }
+  | { ok: false; reason: string }
+> {
   const detected = detectImageMagicBytes(rawBuffer);
   if (!detected) {
     return { ok: false, reason: 'INVALID_MAGIC_BYTES' };
@@ -205,26 +263,29 @@ export function storeSanitizedImageUpload(
     png: 'image/png',
     webp: 'image/webp',
   };
-  if (declaredMime !== expectedMimeMap[detected]) {
+  const expectedMime = expectedMimeMap[detected];
+  if (declaredMime !== expectedMime) {
     return { ok: false, reason: 'MIME_MAGIC_MISMATCH' };
   }
 
   const stripped = stripImageMetadata(rawBuffer, detected);
   const ext = detected === 'jpeg' ? '.jpg' : `.${detected}`;
-  const filename = `${crypto.randomUUID()}${ext}`;
-  const targetPath = path.resolve(ENV.UPLOAD_DIR, filename);
+  const baseId = crypto.randomUUID();
+  const filename = `${baseId}${ext}`;
 
-  // Strict path traversal safeguard
-  if (!targetPath.startsWith(ENV.UPLOAD_DIR)) {
-    return { ok: false, reason: 'PATH_TRAVERSAL_BLOCKED' };
+  try {
+    const secureUrl = await uploadBufferToCloudinary(
+      stripped,
+      detected,
+      expectedMime,
+      baseId
+    );
+    return {
+      ok: true,
+      filename,
+      secureUrl,
+    };
+  } catch {
+    return { ok: false, reason: 'CLOUDINARY_UPLOAD_FAILED' };
   }
-
-  fs.mkdirSync(ENV.UPLOAD_DIR, { recursive: true });
-  fs.writeFileSync(targetPath, stripped, { flag: 'wx' });
-
-  return {
-    ok: true,
-    filename,
-    publicPath: `/uploads/${filename}`,
-  };
 }

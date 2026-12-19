@@ -17,6 +17,7 @@ server/.env.*
 server/data/
 server/backups/
 server/uploads_private/
+server/.audit_tmp/
 *.db
 *.sqlite
 *.sqlite3

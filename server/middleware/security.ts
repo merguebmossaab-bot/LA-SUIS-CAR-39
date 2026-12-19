@@ -324,11 +324,11 @@ export function clearAdminSessionCookie(res: Response): void {
   });
 }
 
-export function requireAdminAuth(
+export async function requireAdminAuth(
   req: AuthenticatedAdminRequest,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   const token = req.cookies?.[ADMIN_COOKIE_NAME];
   if (typeof token !== 'string' || !token) {
     void sendSecurityAlert({
@@ -355,7 +355,7 @@ export function requireAdminAuth(
       throw new Error('Invalid session claim');
     }
 
-    const user = getAdminById(decoded.sub);
+    const user = await getAdminById(decoded.sub);
     if (!user) {
       throw new Error('User no longer exists');
     }
